@@ -72,13 +72,20 @@ class StdioSession {
   private pending = new Map<number, (msg: any) => void>();
   private nextId = 1;
   stderr = "";
+  // Every stdout line that is not JSON. stdout is the protocol channel, so any
+  // such line (a stray log) would corrupt a real client's stream.
+  nonJson: string[] = [];
 
   constructor(serverPath: string, env: Record<string, string> = {}) {
     // Spawn through the bundled tsx cli, the way an MCP client config does. A
     // missing cli.mjs (npm install never ran) is itself a real-channel failure.
+    // An inherited MCP_DEFOLD_DEFAULT would name a project the fixture
+    // registry does not have, so it passes through only when given here.
+    const childEnv: Record<string, string | undefined> = { ...process.env, ...env };
+    if (!("MCP_DEFOLD_DEFAULT" in env)) delete childEnv.MCP_DEFOLD_DEFAULT;
     this.child = spawn("node", [TSX_CLI, serverPath], {
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, ...env },
+      env: childEnv,
     });
     this.child.stderr!.on("data", (d) => { this.stderr += String(d); });
     let buf = "";
@@ -95,7 +102,7 @@ class StdioSession {
             this.pending.get(msg.id)!(msg);
             this.pending.delete(msg.id);
           }
-        } catch { /* non-JSON stdout line — ignore */ }
+        } catch { this.nonJson.push(line); }
       }
     });
   }
@@ -119,21 +126,28 @@ class StdioSession {
   kill(): void { this.child.kill(); }
 }
 
-/** A tool call that must fail, carrying every needle in its message. */
+/**
+ * A tool call that must fail, carrying every needle in its message, in the
+ * shape `kind` names: "tool" is a result with isError: true (the tool failed
+ * while running), "protocol" is a JSON-RPC error (bad arguments).
+ */
 async function callExpectError(
   session: StdioSession,
   name: string,
   args: Record<string, unknown>,
   needles: string[],
+  kind: "tool" | "protocol" = "tool",
 ): Promise<{ ok: boolean; detail: string }> {
   try {
     const result = await session.rpc("tools/call", { name, arguments: args });
     const txt = JSON.stringify(result);
-    if (result?.isError) return { ok: needles.every((n) => txt.includes(n)), detail: txt.slice(0, 220) };
+    if (result?.isError) {
+      return { ok: kind === "tool" && needles.every((n) => txt.includes(n)), detail: `isError result: ${txt.slice(0, 220)}` };
+    }
     return { ok: false, detail: `unexpected success: ${txt.slice(0, 220)}` };
   } catch (e) {
     const msg = String((e as Error).message ?? e);
-    return { ok: needles.every((n) => msg.includes(n)), detail: msg.slice(0, 220) };
+    return { ok: kind === "protocol" && needles.every((n) => msg.includes(n)), detail: `protocol error: ${msg.slice(0, 220)}` };
   }
 }
 
@@ -180,8 +194,8 @@ try {
     tools.filter((t) => !t.inputSchema?.properties?.project).map((t) => t.name).join(", "));
 
   const unknown = await callExpectError(session, "defold_screen",
-    { project: "__no_such_project__" }, ["unknown project", FIXTURE_PROJECT]);
-  check("stdio: an unknown project errors and lists the registry", unknown.ok, unknown.detail);
+    { project: "__no_such_project__" }, ["unknown project", FIXTURE_PROJECT], "protocol");
+  check("stdio: an unknown project is a protocol error that lists the registry", unknown.ok, unknown.detail);
 
   // No game on the fixture port: must fail fast, naming the port and the fix.
   const t0 = Date.now();
@@ -196,6 +210,9 @@ try {
     ["not found", "projects.json"]);
   check("stdio: a missing project root names the path and projects.json",
     noRoot.ok, noRoot.detail);
+
+  check("stdio: stdout carries nothing but JSON-RPC",
+    session.nonJson.length === 0, session.nonJson.slice(0, 3).join(" | "));
 } catch (e) {
   check(`stdio harness error: ${(e as Error).message}`, false, session.stderr.slice(-400));
 } finally {
@@ -235,6 +252,9 @@ try {
   // Held, not consumed: a later call must say the same thing as the first.
   const again = await callExpectError(bare, "defold_state", {}, ["projects.example.json"]);
   check("no-registry: every later tool call repeats it", again.ok, again.detail);
+
+  check("no-registry: stdout carries nothing but JSON-RPC",
+    bare.nonJson.length === 0, bare.nonJson.slice(0, 3).join(" | "));
 } catch (e) {
   check(`no-registry harness error: ${(e as Error).message}`, false, bare.stderr.slice(-400));
 } finally {

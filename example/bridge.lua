@@ -9,8 +9,14 @@ local M = {}
 
 local PORT = 17890 -- match your projects.json entry
 
+-- Limits that keep one misbehaving client from stalling the bridge or the game.
+local MAX_REQUEST = 1024 * 1024 -- bytes in one request line; past this the client is dropped
+local CLIENT_TIMEOUT = 5        -- seconds a client may hold the bridge without completing a request
+local SEND_TIMEOUT = 2          -- seconds send_all waits for a client that stopped reading
+
 local server = nil
 local client = nil
+local client_since = 0
 local buf = ""
 
 -- ---- game-specific hooks: fill these in -----------------------------------
@@ -54,16 +60,21 @@ end
 -- the index of the last byte sent, or `nil, "timeout", last_byte_sent` when it
 -- would block partway through. Sending once and closing (the old behavior)
 -- truncated any frame larger than the OS send buffer. Loop from the byte after
--- the last one sent until the whole frame is out.
+-- the last one sent until the whole frame is out. This runs inside update(),
+-- so a client that stops reading must not hold the game here: give up after
+-- SEND_TIMEOUT seconds (socket.select with no timeout would wait forever).
 local function send_all(sock, data)
   local i, n = 1, #data
+  local deadline = socket.gettime() + SEND_TIMEOUT
   while i <= n do
     local last, err, sent = sock:send(data, i)
     if last then
       i = last + 1                 -- success: last = index of last byte sent
     elseif err == "timeout" then
       i = (sent or i - 1) + 1       -- partial write: resume after last byte sent
-      socket.select(nil, { sock })  -- wait until writable, don't busy-spin
+      local left = deadline - socket.gettime()
+      if left <= 0 then return nil, "timeout" end
+      socket.select(nil, { sock }, left)  -- wait until writable, don't busy-spin
     else
       return nil, err              -- "closed" or a real error: nothing more to do
     end
@@ -79,6 +90,12 @@ local function respond(req)
   elseif req.cmd == "state" then
     return read_state()
   elseif req.cmd == "input" then
+    -- Optional per-key fields defold_input's stop_on reads (PROTOCOL.md), e.g.
+    -- local before = in_combat()  -- read BEFORE the key is applied
+    -- inject_input(...)
+    -- return { ok = true, in_combat_before = before, in_combat = in_combat() }
+    -- in_combat_before lets combat_end fire when the batch's first key ends a
+    -- fight that was already under way.
     inject_input(tostring(req.trigger))
     return { ok = true }
   elseif req.cmd == "start" then
@@ -103,26 +120,49 @@ function M.init()
   print("bridge listening on " .. PORT)
 end
 
+local function drop_client()
+  client:close()
+  client = nil
+  buf = ""
+end
+
+-- The reply to one request line. Valid JSON that is not an object (null, a
+-- number) and an error raised by a game hook both become an error reply, so
+-- neither escapes update() with the client left open.
+local function reply_to(text)
+  local ok, req = pcall(json.decode, text)
+  if not ok then return { error = "bad json" } end
+  if type(req) ~= "table" then return { error = "bad request: expected a JSON object" } end
+  local rok, res = pcall(respond, req)
+  if not rok then return { error = "bridge error: " .. tostring(res) } end
+  return res
+end
+
 -- Call every frame (from a script's update).
 function M.update()
   if not server then return end
   if not client then
     client = server:accept()
-    if client then client:settimeout(0) end
+    if client then
+      client:settimeout(0)
+      client_since = socket.gettime()
+    end
     return
   end
   local line, err, partial = client:receive("*l")
   if partial and #partial > 0 then buf = buf .. partial end
   if line then
-    local ok, req = pcall(json.decode, buf .. line)
+    local res = reply_to(buf .. line)
     buf = ""
-    local res = ok and respond(req) or { error = "bad json" }
     send_all(client, json.encode(res) .. "\n")
-    client:close()
-    client = nil
+    drop_client()
   elseif err == "closed" then
     client = nil
     buf = ""
+  elseif #buf > MAX_REQUEST or socket.gettime() - client_since > CLIENT_TIMEOUT then
+    -- One client at a time: one that never finishes its line must not keep
+    -- every other caller out, or grow buf without limit.
+    drop_client()
   end
 end
 

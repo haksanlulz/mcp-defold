@@ -6,6 +6,7 @@ import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "../server.js";
+import { rejectOnToolError } from "./tool-result.js";
 
 // Exercise the public MCP handlers on ONE connected server while disk changes.
 async function withRegistry(run: (c: Client, file: string, ports: number[], hits: number[]) => Promise<void>, initial = true) {
@@ -34,7 +35,7 @@ async function withRegistry(run: (c: Client, file: string, ports: number[], hits
     server = createServer();
     const [ct, st] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(st), client.connect(ct)]);
-    await run(client, file, ports, hits);
+    await run(rejectOnToolError(client), file, ports, hits);
   } finally {
     await client.close();
     await server?.close();

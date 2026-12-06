@@ -16,6 +16,7 @@ import {
   translateSpawnError,
   type Project,
 } from "../server.js";
+import { rejectOnToolError } from "./tool-result.js";
 
 // A fake in-process bridge: answers the wire protocol so tool handlers can be
 // tested end to end without Defold, a build, or a real game.
@@ -47,6 +48,15 @@ function fakeBridgeResponse(req: any): any {
   }
 }
 
+// Every server here names its own registry, and its unqualified calls mean the
+// first project in it. An MCP_DEFOLD_DEFAULT inherited from the shell would
+// point them at a project these registries do not have.
+const inheritedDefault = process.env.MCP_DEFOLD_DEFAULT;
+delete process.env.MCP_DEFOLD_DEFAULT;
+afterAll(() => {
+  if (inheritedDefault !== undefined) process.env.MCP_DEFOLD_DEFAULT = inheritedDefault;
+});
+
 beforeAll(async () => {
   bridgeServer = net.createServer((sock) => {
     let buf = "";
@@ -71,7 +81,7 @@ async function connectTo(server: ReturnType<typeof createServer>): Promise<Clien
   const client = new Client({ name: "test", version: "1.0.0" }, { capabilities: {} });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
-  return client;
+  return rejectOnToolError(client);
 }
 
 async function connectWith(proj: Project): Promise<Client> {
@@ -692,16 +702,15 @@ describe("defold_run confirms the bridge itself", () => {
   }, PWSH_TIMEOUT);
 
   it("reports a run script that prints the failure marker", async () => {
-    // The scan decides here, while the script is still running, so there is no
-    // exit code to report -- unlike the no-marker case below.
+    // A failure marker is final only once the script exits (a later success
+    // marker outranks it), so the exit code is known and reported too.
     const port = await deadPort();
     const client = await connectWith(
       scriptProject("Write-Output 'FAIL: bob could not resolve dependencies'\nexit 1\n", port),
     );
     const err = await client.callTool({ name: "defold_run", arguments: {} }).catch((e: Error) => e);
-    expect(String(err)).toMatch(/run failed:/);
+    expect(String(err)).toMatch(/run failed \(exit 1\):/);
     expect(String(err)).toContain("bob could not resolve dependencies");
-    expect(String(err)).not.toMatch(/exit \d/);
   }, PWSH_TIMEOUT);
 
   it("carries the script's exit code when it dies without a marker", async () => {

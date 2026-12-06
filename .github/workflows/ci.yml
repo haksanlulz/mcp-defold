@@ -23,14 +23,16 @@ jobs:
       matrix:
         # Two floors, and this matrix measures the higher one. package.json
         # declares engines >=18 for the RUNTIME; the DEV toolchain asks for
-        # more (vitest 4.1.11 wants ^20 || ^22 || >=24, and the vite it pulls,
-        # 8.2.2 as locked, wants ^20.19 || >=22.12). npm only WARNS on engines
-        # unless engine-strict is set and this repo ships no .npmrc, so 18 is
-        # untested here rather than known-broken -- which is what README's
-        # "Two Node floors" paragraph says, and this comment used to contradict.
+        # more (vitest 5.1.2 as locked wants ^22.12 || ^24 || >=26, and the
+        # vite it pulls, 8.4.0, wants ^20.19 || >=22.12). npm only WARNS on
+        # engines unless engine-strict is set and this repo ships no .npmrc,
+        # so 18 and 20 are untested here rather than known-broken -- which is
+        # what README's "Two Node floors" paragraph says. A test in
+        # test/blind-audit-2026-12-06.test.ts fails if this list names a Node
+        # the locked vitest does not support.
         # The server runs under tsx with no build step, so there is no tarball
         # stage to prove the lower bound against either.
-        node: ["20", "22"]
+        node: ["22", "24"]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7

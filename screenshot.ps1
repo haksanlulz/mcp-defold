@@ -4,8 +4,10 @@
 # `FAIL: <reason>` and exits 1.
 param([Parameter(Mandatory)][int]$Port, [Parameter(Mandatory)][string]$Out)
 $ErrorActionPreference = 'Stop'
+# The bridge listens on 127.0.0.1 (PROTOCOL.md); a listener on another address
+# is another process.
 try {
-  $conn = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop | Select-Object -First 1
+  $conn = Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort $Port -State Listen -ErrorAction Stop | Select-Object -First 1
 } catch {
   Write-Output "FAIL: nothing is listening on port $Port (is the game running? use defold_run)"
   exit 1
