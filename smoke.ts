@@ -72,13 +72,20 @@ class StdioSession {
   private pending = new Map<number, (msg: any) => void>();
   private nextId = 1;
   stderr = "";
+  // Every stdout line that is not JSON. stdout is the protocol channel, so any
+  // such line (a stray log) would corrupt a real client's stream.
+  nonJson: string[] = [];
 
   constructor(serverPath: string, env: Record<string, string> = {}) {
     // Spawn through the bundled tsx cli, the way an MCP client config does. A
     // missing cli.mjs (npm install never ran) is itself a real-channel failure.
+    // An inherited MCP_DEFOLD_DEFAULT would name a project the fixture
+    // registry does not have, so it passes through only when given here.
+    const childEnv: Record<string, string | undefined> = { ...process.env, ...env };
+    if (!("MCP_DEFOLD_DEFAULT" in env)) delete childEnv.MCP_DEFOLD_DEFAULT;
     this.child = spawn("node", [TSX_CLI, serverPath], {
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, ...env },
+      env: childEnv,
     });
     this.child.stderr!.on("data", (d) => { this.stderr += String(d); });
     let buf = "";
@@ -95,7 +102,7 @@ class StdioSession {
             this.pending.get(msg.id)!(msg);
             this.pending.delete(msg.id);
           }
-        } catch { /* non-JSON stdout line — ignore */ }
+        } catch { this.nonJson.push(line); }
       }
     });
   }
@@ -196,6 +203,9 @@ try {
     ["not found", "projects.json"]);
   check("stdio: a missing project root names the path and projects.json",
     noRoot.ok, noRoot.detail);
+
+  check("stdio: stdout carries nothing but JSON-RPC",
+    session.nonJson.length === 0, session.nonJson.slice(0, 3).join(" | "));
 } catch (e) {
   check(`stdio harness error: ${(e as Error).message}`, false, session.stderr.slice(-400));
 } finally {
@@ -235,6 +245,9 @@ try {
   // Held, not consumed: a later call must say the same thing as the first.
   const again = await callExpectError(bare, "defold_state", {}, ["projects.example.json"]);
   check("no-registry: every later tool call repeats it", again.ok, again.detail);
+
+  check("no-registry: stdout carries nothing but JSON-RPC",
+    bare.nonJson.length === 0, bare.nonJson.slice(0, 3).join(" | "));
 } catch (e) {
   check(`no-registry harness error: ${(e as Error).message}`, false, bare.stderr.slice(-400));
 } finally {
