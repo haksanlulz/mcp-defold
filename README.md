@@ -17,7 +17,7 @@ I built it because tests and simulators kept passing on builds of my own games t
 | `defold_state` | Compact game-state JSON (fields are game-defined). |
 | `defold_log` | Tail of the game's mirrored debug log. |
 | `defold_bridge` | Raw passthrough for game-specific bridge commands. |
-| `defold_test` | Run the project's headless test suite, if configured. A non-zero exit is a tool error, not a result. `tail` widens the output window (default 12 lines). |
+| `defold_test` | Run the project's headless test suite, if configured. A non-zero exit is a tool error (a result with `isError: true`) carrying the exit code and the tail. `tail` widens the output window (default 12 lines). |
 
 ## Install
 

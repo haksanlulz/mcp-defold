@@ -16,6 +16,7 @@ import {
   translateSpawnError,
   type Project,
 } from "../server.js";
+import { rejectOnToolError } from "./tool-result.js";
 
 // A fake in-process bridge: answers the wire protocol so tool handlers can be
 // tested end to end without Defold, a build, or a real game.
@@ -80,7 +81,7 @@ async function connectTo(server: ReturnType<typeof createServer>): Promise<Clien
   const client = new Client({ name: "test", version: "1.0.0" }, { capabilities: {} });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
-  return client;
+  return rejectOnToolError(client);
 }
 
 async function connectWith(proj: Project): Promise<Client> {

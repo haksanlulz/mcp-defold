@@ -19,6 +19,7 @@ import {
   stopMet,
   type Project,
 } from "../server.js";
+import { rejectOnToolError } from "./tool-result.js";
 
 // A cold pwsh start can exceed vitest's 5s default on its own.
 const PWSH_TIMEOUT = 30_000;
@@ -68,11 +69,12 @@ async function fakeBridge(reply: (req: any) => Reply, port = 0): Promise<{ port:
   return { port: (server.address() as net.AddressInfo).port, reqs, server };
 }
 
-async function connectTo(projects: Record<string, Project>): Promise<Client> {
+// `raw` keeps isError results as results, for the tests that check that shape.
+async function connectTo(projects: Record<string, Project>, raw = false): Promise<Client> {
   const client = new Client({ name: "blind-audit", version: "1.0.0" }, { capabilities: {} });
   const [ct, st] = InMemoryTransport.createLinkedPair();
   await Promise.all([createServer(projects).connect(st), client.connect(ct)]);
-  return client;
+  return raw ? client : rejectOnToolError(client);
 }
 
 const game = (port: number, extra: Partial<Project> = {}): Record<string, Project> =>
@@ -445,5 +447,35 @@ describe("decided behaviour", () => {
     });
     expect(textOf(res)).toMatch(/stopped after final_hit \(1 of 2\): combat_end/);
     expect(b.reqs.map((r) => r.trigger ?? r.cmd)).toEqual(["final_hit", "screen"]);
+  });
+});
+
+describe("tool failures are results, argument errors are protocol errors", () => {
+  it("a failure while running the tool comes back as an isError result naming the cause", async () => {
+    const port = await deadPort();
+    const client = await connectTo(game(port), true);
+    const res: any = await client.callTool({ name: "defold_screen", arguments: {} });
+    expect(res.isError).toBe(true);
+    expect(textOf(res)).toContain(`bridge unreachable on 127.0.0.1:${port}`);
+
+    const b = await fakeBridge(() => ({ ok: false, error: "refused" }));
+    const refused: any = await (await connectTo(game(b.port), true)).callTool({ name: "defold_start", arguments: {} });
+    expect(refused.isError).toBe(true);
+    expect(textOf(refused)).toMatch(/start failed \(refused\)/);
+  });
+
+  it("a bad argument, an unknown project and an unknown tool stay protocol errors (invalid params)", async () => {
+    const client = await connectTo(game(1), true);
+    const calls = [
+      { name: "defold_input", arguments: { triggers: [] } },
+      { name: "defold_screen", arguments: { project: "nope" } },
+      { name: "defold_screen", arguments: { projekt: "game" } },
+      { name: "defold_nothing", arguments: {} },
+    ];
+    for (const call of calls) {
+      const err: any = await client.callTool(call).catch((e: unknown) => e);
+      expect(err, JSON.stringify(call)).toBeInstanceOf(Error);
+      expect(err.code, JSON.stringify(call)).toBe(-32602);
+    }
   });
 });

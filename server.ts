@@ -14,7 +14,9 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import {
   CallToolRequestSchema,
+  ErrorCode,
   ListToolsRequestSchema,
+  McpError,
 } from "@modelcontextprotocol/sdk/types.js";
 import net from "node:net";
 import { spawn } from "node:child_process";
@@ -524,12 +526,17 @@ function linesOrJson(r: any): string {
 function tailLines(v: unknown, fallback: number): number {
   if (typeof v !== "number") {
     if (v === undefined || v === null) return fallback;
-    throw new Error(`tail must be a number, got ${Array.isArray(v) ? "an array" : typeof v}`);
+    throw new ArgumentError(`tail must be a number, got ${Array.isArray(v) ? "an array" : typeof v}`);
   }
   return Number.isFinite(v) && v >= 1 ? Math.trunc(v) : fallback;
 }
 
 // --- argument validation -------------------------------------------------------
+
+// A call whose arguments are wrong: a protocol error (invalid params), never a
+// tool result. Every other failure is the tool failing while it ran, and goes
+// back as a result with isError: true (see the tools/call handler).
+export class ArgumentError extends Error {}
 // The low-level Server hands a handler whatever the client sent; it does not
 // check it against the declared inputSchema. These are that check. None of it
 // is reachable from a well-behaved client, which is exactly why the failure
@@ -540,7 +547,7 @@ function tailLines(v: unknown, fallback: number): number {
 function objectArg(v: unknown, label: string): Record<string, unknown> {
   if (v === undefined || v === null) return {};
   if (typeof v !== "object" || Array.isArray(v)) {
-    throw new Error(`${label} must be an object, got ${Array.isArray(v) ? "an array" : typeof v}`);
+    throw new ArgumentError(`${label} must be an object, got ${Array.isArray(v) ? "an array" : typeof v}`);
   }
   return v as Record<string, unknown>;
 }
@@ -552,7 +559,7 @@ function objectArg(v: unknown, label: string): Record<string, unknown> {
 function commandArg(v: unknown): string {
   if (typeof v !== "string" || !v) {
     const got = Array.isArray(v) ? "an array" : v === "" ? "an empty string" : typeof v;
-    throw new Error(`defold_bridge needs a 'cmd' string, got ${got}`);
+    throw new ArgumentError(`defold_bridge needs a 'cmd' string, got ${got}`);
   }
   return v;
 }
@@ -564,7 +571,7 @@ function commandArg(v: unknown): string {
 function boolArg(v: unknown, label: string): boolean {
   if (v === undefined || v === null) return false;
   if (typeof v !== "boolean") {
-    throw new Error(`${label} must be true or false, got ${Array.isArray(v) ? "an array" : typeof v}`);
+    throw new ArgumentError(`${label} must be true or false, got ${Array.isArray(v) ? "an array" : typeof v}`);
   }
   return v;
 }
@@ -588,10 +595,10 @@ function projectArg(v: unknown, fallback: string): string {
   if (v === undefined) return fallback;
   if (typeof v !== "string") {
     const got = v === null ? "null" : Array.isArray(v) ? "an array" : typeof v;
-    throw new Error(`project must be a string, got ${got}`);
+    throw new ArgumentError(`project must be a string, got ${got}`);
   }
   if (!v) {
-    throw new Error("project must be a non-empty string");
+    throw new ArgumentError("project must be a non-empty string");
   }
   return v;
 }
@@ -604,19 +611,19 @@ export const MAX_TRIGGERS = 100;
 export const MAX_TRIGGER_ID = 64;
 function triggerList(v: unknown): string[] {
   if (!Array.isArray(v) || v.length === 0) {
-    throw new Error("triggers must be a non-empty array of trigger id strings");
+    throw new ArgumentError("triggers must be a non-empty array of trigger id strings");
   }
   if (v.length > MAX_TRIGGERS) {
-    throw new Error(`triggers takes at most ${MAX_TRIGGERS} triggers per call, got ${v.length}`);
+    throw new ArgumentError(`triggers takes at most ${MAX_TRIGGERS} triggers per call, got ${v.length}`);
   }
   v.forEach((t, i) => {
     if (typeof t !== "string" || !t) {
-      throw new Error(`triggers[${i}] must be a non-empty string, got ${typeof t}`);
+      throw new ArgumentError(`triggers[${i}] must be a non-empty string, got ${typeof t}`);
     }
     // Characters, as the schema's maxLength counts them, not UTF-16 units.
     const chars = [...t].length;
     if (chars > MAX_TRIGGER_ID) {
-      throw new Error(`triggers[${i}] must be at most ${MAX_TRIGGER_ID} characters, got ${chars}`);
+      throw new ArgumentError(`triggers[${i}] must be at most ${MAX_TRIGGER_ID} characters, got ${chars}`);
     }
   });
   return v as string[];
@@ -629,10 +636,10 @@ export const STOP_CONDITIONS = ["down", "mode_change", "player_turn", "scene", "
 
 function stopList(v: unknown): string[] {
   if (v === undefined) return [];
-  if (!Array.isArray(v)) throw new Error("stop_on must be an array of condition names");
+  if (!Array.isArray(v)) throw new ArgumentError("stop_on must be an array of condition names");
   for (const c of v) {
     if (typeof c !== "string" || !(STOP_CONDITIONS as readonly string[]).includes(c)) {
-      throw new Error(`stop_on '${String(c)}' is not a condition; use: ${STOP_CONDITIONS.join(", ")}`);
+      throw new ArgumentError(`stop_on '${String(c)}' is not a condition; use: ${STOP_CONDITIONS.join(", ")}`);
     }
   }
   return v as string[];
@@ -708,7 +715,7 @@ function validateArgs(toolName: string, accepted: string[], args: Record<string,
     const near = nearestArg(k, accepted);
     return near ? `"${k}" (did you mean "${near}"?)` : `"${k}"`;
   });
-  throw new Error(
+  throw new ArgumentError(
     `${toolName} does not accept ${described.join(", ")}. ` +
       `Accepted arguments: ${accepted.join(", ")}. Nothing was queried.`,
   );
@@ -778,7 +785,7 @@ export function createServer(projects?: Record<string, Project>) {
     // out of net.createConnection instead of the message it is here to give.
     const p = Object.prototype.hasOwnProperty.call(registry, name) ? registry[name] : undefined;
     if (!p) {
-      throw new Error(
+      throw new ArgumentError(
         `unknown project '${name}'. Registered: ${Object.keys(registry).join(", ")}`,
       );
     }
@@ -919,10 +926,26 @@ export function createServer(projects?: Record<string, Project>) {
     tools: withAnnotations(TOOLS).map((t) => ({ ...t, inputSchema: { ...t.inputSchema, additionalProperties: false } })),
   }));
 
+  // MCP separates the two kinds of failure: a request the server cannot take
+  // (an unknown tool, bad arguments) is a protocol error, and a tool that
+  // failed while running is a result with isError: true, which the client
+  // shows to the model as the tool's answer.
   server.setRequestHandler(CallToolRequestSchema, async (req) => {
-    const { name, arguments: args = {} } = req.params;
+    try {
+      return await callTool(req.params.name, req.params.arguments ?? {});
+    } catch (e) {
+      if (e instanceof ArgumentError) throw new McpError(ErrorCode.InvalidParams, e.message);
+      return {
+        content: [{ type: "text" as const, text: e instanceof Error ? e.message : String(e) }],
+        isError: true,
+      };
+    }
+  });
+
+  async function callTool(name: string, args: Record<string, unknown>) {
     const accepted = acceptedArgsOf(TOOLS, name);
-    if (accepted) validateArgs(name, accepted, args as Record<string, unknown>);
+    if (!accepted) throw new ArgumentError(`Unknown tool: ${name}`);
+    validateArgs(name, accepted, args);
     // Refuse oversized batches before resolveProject reads the registry.
     const inputTriggers = name === "defold_input" ? triggerList(args.triggers) : undefined;
     const p = resolveProject(args);
@@ -1177,9 +1200,9 @@ export function createServer(projects?: Record<string, Project>) {
         return text(`exit ${r.code}\n${tail}`);
       }
       default:
-        throw new Error(`Unknown tool: ${name}`);
+        throw new ArgumentError(`Unknown tool: ${name}`);
     }
-  });
+  }
 
   return server;
 }

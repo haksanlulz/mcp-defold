@@ -114,9 +114,11 @@ describe("ALL-2 planted environment secret", () => {
     noSecret(result);
     fail = true;
     emptyPort = name === "defold_run";
-    const error = await c.callTool({ name, arguments: args }).catch((e: unknown) => e);
-    expect(error).toBeInstanceOf(Error);
-    noSecret(error);
+    // A failure while the tool runs is a result with isError: true.
+    const failed = await c.callTool({ name, arguments: args });
+    expect(failed.isError).toBe(true);
+    noSecret(failed);
+    // Bad arguments and an unknown tool stay protocol errors.
     const invalid = await c.callTool({ name, arguments: { ...args, unexpected: true } }).catch((e: unknown) => e);
     expect(invalid).toBeInstanceOf(Error);
     noSecret(invalid);

@@ -126,21 +126,28 @@ class StdioSession {
   kill(): void { this.child.kill(); }
 }
 
-/** A tool call that must fail, carrying every needle in its message. */
+/**
+ * A tool call that must fail, carrying every needle in its message, in the
+ * shape `kind` names: "tool" is a result with isError: true (the tool failed
+ * while running), "protocol" is a JSON-RPC error (bad arguments).
+ */
 async function callExpectError(
   session: StdioSession,
   name: string,
   args: Record<string, unknown>,
   needles: string[],
+  kind: "tool" | "protocol" = "tool",
 ): Promise<{ ok: boolean; detail: string }> {
   try {
     const result = await session.rpc("tools/call", { name, arguments: args });
     const txt = JSON.stringify(result);
-    if (result?.isError) return { ok: needles.every((n) => txt.includes(n)), detail: txt.slice(0, 220) };
+    if (result?.isError) {
+      return { ok: kind === "tool" && needles.every((n) => txt.includes(n)), detail: `isError result: ${txt.slice(0, 220)}` };
+    }
     return { ok: false, detail: `unexpected success: ${txt.slice(0, 220)}` };
   } catch (e) {
     const msg = String((e as Error).message ?? e);
-    return { ok: needles.every((n) => msg.includes(n)), detail: msg.slice(0, 220) };
+    return { ok: kind === "protocol" && needles.every((n) => msg.includes(n)), detail: `protocol error: ${msg.slice(0, 220)}` };
   }
 }
 
@@ -187,8 +194,8 @@ try {
     tools.filter((t) => !t.inputSchema?.properties?.project).map((t) => t.name).join(", "));
 
   const unknown = await callExpectError(session, "defold_screen",
-    { project: "__no_such_project__" }, ["unknown project", FIXTURE_PROJECT]);
-  check("stdio: an unknown project errors and lists the registry", unknown.ok, unknown.detail);
+    { project: "__no_such_project__" }, ["unknown project", FIXTURE_PROJECT], "protocol");
+  check("stdio: an unknown project is a protocol error that lists the registry", unknown.ok, unknown.detail);
 
   // No game on the fixture port: must fail fast, naming the port and the fix.
   const t0 = Date.now();
