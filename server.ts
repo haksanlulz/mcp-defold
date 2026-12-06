@@ -390,7 +390,7 @@ function outputCollector() {
   };
 }
 
-function runPwsh(args: string[], cwd: string, timeoutMs: number): Promise<{ code: number; out: string }> {
+export function runPwsh(args: string[], cwd: string, timeoutMs: number): Promise<{ code: number; out: string }> {
   return new Promise((resolve, reject) => {
     ensureRoot(cwd);
     const child = spawn("pwsh", ["-NoProfile", ...args], { cwd });
@@ -438,7 +438,7 @@ export function markerVerdict(out: string, success: RegExp, failure: RegExp): Ma
 // Success settles as soon as it appears. Failure does not: success outranks
 // it (markerVerdict), and a later chunk may still carry the success marker,
 // so a FAIL line is read as final only once the script has exited.
-function runPwshUntilMarker(
+export function runPwshUntilMarker(
   args: string[],
   cwd: string,
   opts: { success: RegExp; failure: RegExp; timeoutMs: number },
