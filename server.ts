@@ -22,6 +22,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
+import { randomUUID } from "node:crypto";
+import { StringDecoder } from "node:string_decoder";
 
 const BRIDGE_HOST = "127.0.0.1";
 
@@ -57,6 +59,11 @@ export function loadProjects(regPath?: string): Record<string, Project> {
   }
   const ports = new Set<number>();
   for (const [name, p] of Object.entries(parsed)) {
+    if (!name) {
+      // An explicit project:"" is refused, so this entry could only ever be
+      // reached as the default.
+      throw new Error(`project registry ${path} has an empty project name`);
+    }
     if (!p || typeof p !== "object" || Array.isArray(p)) {
       throw new Error(`project '${name}' must be an object with root, port, and runScript`);
     }
@@ -120,6 +127,10 @@ export class BridgeSocketTimeout extends BridgeError {}
 // happens after something accepted the dial, so it says the port is held.
 export class BridgeUnreachable extends BridgeError {}
 
+// The most a bridge reply may carry before its newline. A composed frame or a
+// log tail is kilobytes; this is far above any real one and far below memory.
+export const MAX_REPLY_BYTES = 16 * 1024 * 1024;
+
 export function bridgeCall(req: BridgeReq, port: number, timeoutMs = 8000): Promise<any> {
   const queuedAt = Date.now();
   const prev = inFlight.get(port) ?? Promise.resolve();
@@ -165,14 +176,81 @@ export function bridgeCall(req: BridgeReq, port: number, timeoutMs = 8000): Prom
   });
 }
 
+// Whether anything accepts a dial on the port, taking the same per-port slot
+// as bridgeCall: the protocol promises the bridge one connection at a time,
+// and a raw probe alongside a queued call broke that. Bounded by timeoutMs
+// whether the wait is in the queue or in the dial; a probe that runs out of
+// time proves nothing free, so it reads as held.
+function portAccepts(port: number, timeoutMs: number): Promise<boolean> {
+  const prev = inFlight.get(port) ?? Promise.resolve();
+  let release!: () => void;
+  const tail = prev.then(() => new Promise<void>((r) => (release = r)));
+  inFlight.set(port, tail);
+  void tail.then(() => {
+    if (inFlight.get(port) === tail) inFlight.delete(port);
+  });
+  return new Promise((resolve) => {
+    let done = false;
+    let released = false;
+    let sock: net.Socket | undefined;
+    const free = () => {
+      if (released) return;
+      released = true;
+      sock?.destroy?.();
+      release();
+    };
+    const settle = (held: boolean) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolve(held);
+    };
+    const timer = setTimeout(() => {
+      settle(true);
+      if (sock) free(); // still dialing: give the slot back now
+    }, timeoutMs);
+    const run = () => {
+      if (done) return free(); // timed out in the queue; never dial
+      sock = net.connect({ host: BRIDGE_HOST, port });
+      sock.once("connect", () => { free(); settle(true); });
+      sock.once("error", () => { free(); settle(false); });
+    };
+    void prev.then(run, run);
+  });
+}
+
+// A reply that says the command did not happen. PROTOCOL.md has ping, input,
+// start and quit answer {"ok": true}; a bridge answering with an error or
+// ok:false refused it.
+function refusal(r: any): string | null {
+  if (r?.error) return String(r.error);
+  if (r?.ok === false) return "ok=false";
+  return null;
+}
+
+// Ports with a defold_run between its preflight and its confirming ping. Two
+// launches at once both found the port empty and both ran the script.
+const launching = new Set<number>();
+
 // `timeoutMs` is what is left of the caller's budget; `budgetMs` is what the
 // caller asked for. They differ once a call has waited in the queue, and the
 // message quotes the budget: a caller who set 1000ms cannot match a timeout
 // reported as 890ms against anything it knows.
 function bridgeSocketCall(req: BridgeReq, port: number, timeoutMs: number, budgetMs = timeoutMs): Promise<any> {
   return new Promise((resolve, reject) => {
+    // Serialize before dialing. A request JSON.stringify cannot handle (nested
+    // deeper than the stack) used to throw inside the socket's connect handler,
+    // where nothing catches it: an uncaught exception for the whole process.
+    let wire: string;
+    try {
+      wire = JSON.stringify(req) + "\n";
+    } catch (e: any) {
+      reject(new Error(`bridge request could not be serialized: ${e.message}`));
+      return;
+    }
     const sock = net.createConnection({ host: BRIDGE_HOST, port });
     const chunks: Buffer[] = [];
+    let received = 0;
     let settled = false;
     const finish = (fn: () => void) => {
       if (settled) return;
@@ -187,7 +265,7 @@ function bridgeSocketCall(req: BridgeReq, port: number, timeoutMs: number, budge
     let connected = false;
     sock.on("connect", () => {
       connected = true;
-      sock.write(JSON.stringify(req) + "\n");
+      sock.write(wire);
     });
     sock.on("data", (d) => {
       // A socket emits Buffers unless setEncoding() was called, which this one
@@ -196,7 +274,17 @@ function bridgeSocketCall(req: BridgeReq, port: number, timeoutMs: number, budge
       // a cast would be a lie the day someone adds an encoding.
       const buf = Buffer.isBuffer(d) ? d : Buffer.from(d, "utf-8");
       chunks.push(buf);
-      if (!buf.includes(0x0a)) return; // wait for the newline byte; decode once, chunk-split-safe
+      received += buf.length;
+      if (!buf.includes(0x0a)) {
+        // The deadline bounds time, not bytes: a bridge streaming without a
+        // newline would otherwise be buffered until memory runs out.
+        if (received > MAX_REPLY_BYTES) {
+          finish(() => reject(new BridgeError(
+            `bridge on ${BRIDGE_HOST}:${port} sent more than ${MAX_REPLY_BYTES} bytes without ending its reply line`,
+          )));
+        }
+        return; // wait for the newline byte; decode once, chunk-split-safe
+      }
       const line = Buffer.concat(chunks).toString("utf-8").split("\n", 1)[0];
       finish(() => {
         let reply: unknown;
@@ -271,20 +359,49 @@ export function translateSpawnError(e: NodeJS.ErrnoException): Error {
   return new Error(`failed to launch pwsh: ${e.message}`);
 }
 
+// The most script output a runner keeps, in characters. Every caller reads a
+// tail (2000 characters, or `tail` lines), and a verbose or runaway script can
+// print for minutes; past this the oldest output is dropped, whole lines first.
+export const MAX_SCRIPT_OUTPUT = 4 * 1024 * 1024;
+
+// Collects a child's stdout and stderr. Each stream gets its own UTF-8
+// decoder, so a character split across two chunks is not mangled into two
+// replacement characters.
+function outputCollector() {
+  let out = "";
+  const decoders = new Map<unknown, StringDecoder>();
+  const append = (stream: unknown, d: Buffer | string) => {
+    let dec = decoders.get(stream);
+    if (!dec) decoders.set(stream, (dec = new StringDecoder("utf8")));
+    out += typeof d === "string" ? d : dec.write(d);
+    if (out.length > MAX_SCRIPT_OUTPUT) {
+      const cut = out.length - MAX_SCRIPT_OUTPUT;
+      const nl = out.indexOf("\n", cut);
+      out = out.slice(nl >= 0 && nl - cut < 64 * 1024 ? nl + 1 : cut);
+    }
+  };
+  return {
+    on(stream: NodeJS.ReadableStream | null | undefined, extra?: () => void) {
+      stream?.on("data", (d: Buffer | string) => { append(stream, d); extra?.(); });
+    },
+    get text() { return out; },
+  };
+}
+
 function runPwsh(args: string[], cwd: string, timeoutMs: number): Promise<{ code: number; out: string }> {
   return new Promise((resolve, reject) => {
     ensureRoot(cwd);
     const child = spawn("pwsh", ["-NoProfile", ...args], { cwd });
-    let out = "";
+    const out = outputCollector();
     const timer = setTimeout(() => {
       killTree(child);
-      reject(new Error(`pwsh timed out after ${timeoutMs}ms; partial output:\n${out.slice(-2000)}`));
+      reject(new Error(`pwsh timed out after ${timeoutMs}ms; partial output:\n${out.text.slice(-2000)}`));
     }, timeoutMs);
-    child.stdout.on("data", (d) => (out += d.toString()));
-    child.stderr.on("data", (d) => (out += d.toString()));
+    out.on(child.stdout);
+    out.on(child.stderr);
     child.on("close", (code) => {
       clearTimeout(timer);
-      resolve({ code: code ?? -1, out });
+      resolve({ code: code ?? -1, out: out.text });
     });
     child.on("error", (e) => {
       clearTimeout(timer);
@@ -294,7 +411,7 @@ function runPwsh(args: string[], cwd: string, timeoutMs: number): Promise<{ code
 }
 
 // The outcome of a marker scan. `code` is null while the process is still
-// running (a marker decided it) and the exit code when nothing matched.
+// running (the success marker decided it) and the exit code otherwise.
 type MarkerRun = { ok: boolean; out: string; code: number | null };
 
 export type MarkerVerdict = "ok" | "fail" | "none";
@@ -313,7 +430,12 @@ export function markerVerdict(out: string, success: RegExp, failure: RegExp): Ma
 // result on stdout, then exits. Can't wait for "close": the windowed engine
 // the script backgrounds inherits the stdout pipe handle on Windows, so the
 // pipe never closes. Resolve on the stdout marker instead, and unref the
-// child so the still-open pipe can't pin the event loop.
+// child and its stdio pipes so the still-open pipes can't pin the event loop
+// (unref on the child alone leaves the three pipe handles holding it).
+//
+// Success settles as soon as it appears. Failure does not: success outranks
+// it (markerVerdict), and a later chunk may still carry the success marker,
+// so a FAIL line is read as final only once the script has exited.
 function runPwshUntilMarker(
   args: string[],
   cwd: string,
@@ -322,37 +444,46 @@ function runPwshUntilMarker(
   return new Promise((resolve, reject) => {
     ensureRoot(cwd);
     const child = spawn("pwsh", ["-NoProfile", ...args], { cwd });
-    let out = "";
+    const out = outputCollector();
     let settled = false;
     const finish = (result: MarkerRun | Error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      child.stdout.removeAllListeners();
-      child.stderr.removeAllListeners();
+      child.stdout?.removeAllListeners();
+      child.stderr?.removeAllListeners();
       child.unref();
+      for (const pipe of [child.stdin, child.stdout, child.stderr]) {
+        (pipe as { unref?: () => void } | null)?.unref?.();
+      }
       if (result instanceof Error) reject(result);
       else resolve(result);
     };
     const timer = setTimeout(() => {
       killTree(child); // timeout means a wedged build, not a launched game
-      finish(new Error(`script timed out after ${opts.timeoutMs}ms; partial output:\n${out.slice(-2000)}`));
+      finish(new Error(`script timed out after ${opts.timeoutMs}ms; partial output:\n${out.text.slice(-2000)}`));
     }, opts.timeoutMs);
-    const verdict = () => markerVerdict(out, opts.success, opts.failure);
-    const scan = (d: Buffer) => {
-      out += d.toString();
+    const verdict = () => markerVerdict(out.text, opts.success, opts.failure);
+    const scan = () => {
       // Still running, so there is no exit code to report yet.
-      const v = verdict();
-      if (v !== "none") finish({ ok: v === "ok", out, code: null });
+      if (verdict() === "ok") finish({ ok: true, out: out.text, code: null });
     };
-    child.stdout.on("data", scan);
-    child.stderr.on("data", scan);
-    // Exited without either marker. bob and java exit codes say what went
-    // wrong on a build failure, so carry the code out rather than dropping it.
-    child.on("exit", (code) =>
-      setTimeout(() => finish({ ok: verdict() === "ok", out, code: code ?? -1 }), 50));
+    out.on(child.stdout, scan);
+    out.on(child.stderr, scan);
+    // Exited: a failure marker, or neither. bob and java exit codes say what
+    // went wrong on a build failure, so carry the code out rather than dropping it.
+    const exited = (code: number | null) =>
+      setTimeout(() => finish({ ok: verdict() === "ok", out: out.text, code: code ?? -1 }), 50);
+    child.on("exit", exited);
+    child.on("close", exited); // whichever comes first; finish runs once
     child.on("error", (e) => finish(translateSpawnError(e)));
   });
+}
+
+// One file per capture. A timestamp alone repeats within a millisecond, and
+// two captures of one port would then write and read the same PNG.
+export function screenshotPath(port: number): string {
+  return join(tmpdir(), "mcp-defold", `port${port}-${Date.now()}-${randomUUID()}.png`);
 }
 
 function text(s: string) {
@@ -387,13 +518,15 @@ function linesOrJson(r: any): string {
 // wrong-shaped argument silently chose a window instead of erroring -- and a
 // one-line window on defold_test is the harm its `tail` exists to prevent,
 // the failing assertion scrolled out of the tail. A number that is merely
-// useless (0, -1, NaN) still falls back; a wrong TYPE does not.
+// useless (0, -1, NaN, or a fraction below one) still falls back; a wrong
+// TYPE does not. A fraction below one must not truncate to 0: slice(-0) is
+// the whole output, and the bridge would be asked for a zero-line tail.
 function tailLines(v: unknown, fallback: number): number {
   if (typeof v !== "number") {
     if (v === undefined || v === null) return fallback;
     throw new Error(`tail must be a number, got ${Array.isArray(v) ? "an array" : typeof v}`);
   }
-  return Number.isFinite(v) && v > 0 ? Math.trunc(v) : fallback;
+  return Number.isFinite(v) && v >= 1 ? Math.trunc(v) : fallback;
 }
 
 // --- argument validation -------------------------------------------------------
@@ -476,8 +609,10 @@ function triggerList(v: unknown): string[] {
     if (typeof t !== "string" || !t) {
       throw new Error(`triggers[${i}] must be a non-empty string, got ${typeof t}`);
     }
-    if (t.length > MAX_TRIGGER_ID) {
-      throw new Error(`triggers[${i}] must be at most ${MAX_TRIGGER_ID} characters, got ${t.length}`);
+    // Characters, as the schema's maxLength counts them, not UTF-16 units.
+    const chars = [...t].length;
+    if (chars > MAX_TRIGGER_ID) {
+      throw new Error(`triggers[${i}] must be at most ${MAX_TRIGGER_ID} characters, got ${chars}`);
     }
   });
   return v as string[];
@@ -499,10 +634,16 @@ function stopList(v: unknown): string[] {
   return v as string[];
 }
 
+// Both fields reported and different. A reply with mode_before and no mode
+// says nothing about the mode after the key.
+function modeChanged(r: any): boolean {
+  return r?.mode_before !== undefined && r?.mode !== undefined && r.mode !== r.mode_before;
+}
+
 export function stopMet(conds: string[], r: any, wasInCombat: boolean): string | null {
   for (const c of conds) {
     if (c === "down" && r?.down === true) return c;
-    if (c === "mode_change" && r?.mode_before !== undefined && r.mode !== r.mode_before) return c;
+    if (c === "mode_change" && modeChanged(r)) return c;
     if (c === "player_turn" && r?.turn === "player") return c;
     if (c === "scene" && r?.scene === true) return c;
     if (c === "combat_end" && wasInCombat && r?.in_combat === false) return c;
@@ -643,6 +784,7 @@ export function createServer(projects?: Record<string, Project>) {
   const PROJECT_PROP = {
     project: {
       type: "string",
+      minLength: 1,
       description: "Registered project to target. Registry changes apply on the next call; the default project name is pinned at startup (or the first valid registry).",
     },
   };
@@ -694,7 +836,8 @@ export function createServer(projects?: Record<string, Project>) {
             ...PROJECT_PROP,
             triggers: {
               type: "array",
-              items: { type: "string", maxLength: MAX_TRIGGER_ID },
+              items: { type: "string", minLength: 1, maxLength: MAX_TRIGGER_ID },
+              minItems: 1,
               maxItems: MAX_TRIGGERS,
               description: `Trigger ids pressed in order, e.g. ["key_w","key_w","key_e"]; at most ${MAX_TRIGGERS} per call`,
             },
@@ -743,7 +886,7 @@ export function createServer(projects?: Record<string, Project>) {
           type: "object",
           properties: {
             ...PROJECT_PROP,
-            cmd: { type: "string", description: "Bridge command (e.g. 'ping', 'screen', 'advance')" },
+            cmd: { type: "string", minLength: 1, description: "Bridge command (e.g. 'ping', 'screen', 'advance')" },
             args: { type: "object", description: "Extra fields merged into the request" },
           },
           required: ["cmd"],
@@ -778,105 +921,123 @@ export function createServer(projects?: Record<string, Project>) {
       case "defold_run": {
         // Before the preflight: a call that cannot run should not dial a port.
         const skipBuild = boolArg(args.skip_build, "skip_build");
-        // Preflight: if a bridged game already answers on this port, refuse.
-        // Launching a second instance would leave us silently driving the
-        // stale one (the new engine can't bind the port the old one holds).
-        let alreadyLive = false;
-        let queued = false;
-        let silentHolder: string | undefined; // why the ping failed, when something holds the port
+        // A launch in progress has not bound the port yet, so the preflight
+        // below would find it empty and start a second build and engine.
+        if (launching.has(p.port)) {
+          throw new Error(`defold_run is already launching on port ${p.port}; wait for that call to finish`);
+        }
+        launching.add(p.port);
         try {
-          await bridgeCall({ cmd: "ping" }, p.port, 2000);
-          alreadyLive = true;
-        } catch (e) {
-          // A ping that never left the queue is not evidence of an empty port.
-          // It means another bridge call is holding the slot, and a call only
-          // holds the slot by having connected -- something accepted its dial.
-          // Reading that as "safe to launch" put a second engine on top of a
-          // running game, which is the one thing this preflight exists to stop.
-          //
-          // A socket timeout is the same evidence one step further along: the
-          // dial COMPLETED, something on this port accepted it and then said
-          // nothing -- a wedged engine still holding the socket. A port a
-          // process is holding is not a port a second engine can bind, so this
-          // has to refuse the launch rather than invite one that ends up
-          // driving the old instance.
-          //
-          // Non-JSON, a reply that is not an object, and a hang-up or reset
-          // before a reply are the same evidence again: each proves something
-          // accepted the connection. So the rule is the dial, not the reply:
-          // only BridgeUnreachable (nothing accepted it) reads as an empty port.
-          if (e instanceof BridgeQueueTimeout) {
-            // Never dialed, so nothing failed to answer THIS ping. Another call
-            // of this server holds the slot, so something accepted its dial.
-            // Whether that is a live game or a wedged one is not known until
-            // that call finishes, so the refusal claims neither.
+          // Preflight: if a bridged game already answers on this port, refuse.
+          // Launching a second instance would leave us silently driving the
+          // stale one (the new engine can't bind the port the old one holds).
+          let alreadyLive = false;
+          let queued = false;
+          let silentHolder: string | undefined; // why the ping failed, when something holds the port
+          try {
+            await bridgeCall({ cmd: "ping" }, p.port, 2000);
             alreadyLive = true;
-            queued = true;
-          } else if (!(e instanceof BridgeUnreachable)) {
-            alreadyLive = true;
-            // What the socket saw, without the advice written for an ordinary
-            // call: the timeout's "use defold_run" would name the call this
-            // refusal is refusing.
-            silentHolder = e instanceof BridgeError ? e.observed : (e as Error).message;
+          } catch (e) {
+            // A ping that never left the queue is not evidence of an empty port.
+            // It means another bridge call is holding the slot, and a call only
+            // holds the slot by having connected -- something accepted its dial.
+            // Reading that as "safe to launch" put a second engine on top of a
+            // running game, which is the one thing this preflight exists to stop.
+            //
+            // A socket timeout is the same evidence one step further along: the
+            // dial COMPLETED, something on this port accepted it and then said
+            // nothing -- a wedged engine still holding the socket. A port a
+            // process is holding is not a port a second engine can bind, so this
+            // has to refuse the launch rather than invite one that ends up
+            // driving the old instance.
+            //
+            // Non-JSON, a reply that is not an object, and a hang-up or reset
+            // before a reply are the same evidence again: each proves something
+            // accepted the connection. So the rule is the dial, not the reply:
+            // only BridgeUnreachable (nothing accepted it) reads as an empty port.
+            if (e instanceof BridgeQueueTimeout) {
+              // Never dialed, so nothing failed to answer THIS ping. Another call
+              // of this server holds the slot, so something accepted its dial.
+              // Whether that is a live game or a wedged one is not known until
+              // that call finishes, so the refusal claims neither.
+              alreadyLive = true;
+              queued = true;
+            } else if (!(e instanceof BridgeUnreachable)) {
+              alreadyLive = true;
+              // What the socket saw, without the advice written for an ordinary
+              // call: the timeout's "use defold_run" would name the call this
+              // refusal is refusing.
+              silentHolder = e instanceof BridgeError ? e.observed : (e as Error).message;
+            }
           }
-        }
-        if (alreadyLive && silentHolder === undefined) {
-          throw new Error(queued
-            ? `something is already running on port ${p.port}: another bridge call of this server is still connected to it, so this ping never dialed. Let that call finish, then call defold_run again; if the port is still held, that refusal says how to clear it (defold_stop now would queue behind the same call)`
-            : `a bridged game is already running on port ${p.port}; stop it with defold_stop first`);
-        }
-        if (alreadyLive) {
-          // The holder gave no bridge reply, so the plain advice is a closed
-          // loop: defold_stop is itself a bridge call, and a wedged engine never
-          // acts on it. Name the step after that, with the port to look up. The
-          // holder may be a wedged engine or another program (an HTTP reply is
-          // plainly not the game), so ending it is conditional on which.
-          throw new Error(
-            `something is already running on port ${p.port} but did not answer a ping (${silentHolder}). ` +
-            `Try defold_stop first. defold_stop sends the bridge quit command, which only a bridge that answers acts on. ` +
-            `If it fails too, find the process listening on port ${p.port} ` +
-            `(Windows: Get-NetTCPConnection -LocalPort ${p.port} -State Listen | Select-Object OwningProcess; ` +
-            `elsewhere: lsof -nP -iTCP:${p.port} -sTCP:LISTEN). ` +
-            `If it is this project's game, it is wedged: end the process listening on port ${p.port}. ` +
-            `If it is another program, the port is taken: end that program or give this project another port in projects.json. ` +
-            `Then call defold_run again.`,
-          );
-        }
-        const a = [p.runScript];
-        if (skipBuild) a.push("-SkipBuild");
-        const r = await runPwshUntilMarker(a, p.root, {
-          success: /bridge LIVE on /,
-          failure: /^FAIL:/m,
-          timeoutMs: 180_000,
-        });
-        if (!r.ok) {
-          throw new Error(
-            `run failed${r.code === null ? "" : ` (exit ${r.code})`}:\n${r.out.slice(-2000)}`,
-          );
-        }
-        // The marker is the run script's CLAIM that the bridge is up. Confirm
-        // it here, so "returns when the bridge answers" is true of this server
-        // rather than true of a script this server does not control. Without
-        // it, a script that prints the marker early -- or an engine that binds
-        // the port and dies -- reports a successful launch, and the failure
-        // resurfaces later as a bridge error from whichever tool is called next.
-        try {
-          await bridgeCall({ cmd: "ping" }, p.port);
-        } catch (e: any) {
-          // A ping that never left the queue is the same observation the
-          // preflight above reads as "a bridge is answering": the slot is only
-          // held by a call that connected. Reporting it as "no bridge answered"
-          // would make one observation mean opposite things thirty lines apart,
-          // and would fail a launch that worked -- whose retry the preflight
-          // then refuses with "already running".
-          if (!(e instanceof BridgeQueueTimeout)) {
+          if (alreadyLive && silentHolder === undefined) {
+            throw new Error(queued
+              ? `something is already running on port ${p.port}: another bridge call of this server is still connected to it, so this ping never dialed. Let that call finish, then call defold_run again; if the port is still held, that refusal says how to clear it (defold_stop now would queue behind the same call)`
+              : `a bridged game is already running on port ${p.port}; stop it with defold_stop first`);
+          }
+          if (alreadyLive) {
+            // The holder gave no bridge reply, so the plain advice is a closed
+            // loop: defold_stop is itself a bridge call, and a wedged engine never
+            // acts on it. Name the step after that, with the port to look up. The
+            // holder may be a wedged engine or another program (an HTTP reply is
+            // plainly not the game), so ending it is conditional on which.
             throw new Error(
-              `defold_run: the run script printed the bridge marker, but no bridge answered on port ${p.port}. ` +
-              `Cause: ${e.message}\nScript output:\n${r.out.slice(-2000)}`,
+              `something is already running on port ${p.port} but did not answer a ping (${silentHolder}). ` +
+              `Try defold_stop first. defold_stop sends the bridge quit command, which only a bridge that answers acts on. ` +
+              `If it fails too, find the process listening on port ${p.port} ` +
+              `(Windows: Get-NetTCPConnection -LocalPort ${p.port} -State Listen | Select-Object OwningProcess; ` +
+              `elsewhere: lsof -nP -iTCP:${p.port} -sTCP:LISTEN). ` +
+              `If it is this project's game, it is wedged: end the process listening on port ${p.port}. ` +
+              `If it is another program, the port is taken: end that program or give this project another port in projects.json. ` +
+              `Then call defold_run again.`,
             );
           }
+          const a = [p.runScript];
+          if (skipBuild) a.push("-SkipBuild");
+          const r = await runPwshUntilMarker(a, p.root, {
+            success: /bridge LIVE on /,
+            failure: /^FAIL:/m,
+            timeoutMs: 180_000,
+          });
+          if (!r.ok) {
+            throw new Error(
+              `run failed${r.code === null ? "" : ` (exit ${r.code})`}:\n${r.out.slice(-2000)}`,
+            );
+          }
+          // The marker is the run script's CLAIM that the bridge is up. Confirm
+          // it here, so "returns when the bridge answers" is true of this server
+          // rather than true of a script this server does not control. Without
+          // it, a script that prints the marker early -- or an engine that binds
+          // the port and dies -- reports a successful launch, and the failure
+          // resurfaces later as a bridge error from whichever tool is called next.
+          let confirm: any;
+          try {
+            confirm = await bridgeCall({ cmd: "ping" }, p.port);
+          } catch (e: any) {
+            // A ping that never left the queue is the same observation the
+            // preflight above reads as "a bridge is answering": the slot is only
+            // held by a call that connected. Reporting it as "no bridge answered"
+            // would make one observation mean opposite things thirty lines apart,
+            // and would fail a launch that worked -- whose retry the preflight
+            // then refuses with "already running".
+            if (!(e instanceof BridgeQueueTimeout)) {
+              throw new Error(
+                `defold_run: the run script printed the bridge marker, but no bridge answered on port ${p.port}. ` +
+                `Cause: ${e.message}\nScript output:\n${r.out.slice(-2000)}`,
+              );
+            }
+          }
+          const no = refusal(confirm);
+          if (no !== null) {
+            throw new Error(
+              `defold_run: the run script printed the bridge marker, but the bridge on port ${p.port} refused ping (${no}).\n` +
+              `Script output:\n${r.out.slice(-2000)}`,
+            );
+          }
+          return text(r.out.trim());
+        } finally {
+          launching.delete(p.port);
         }
-        return text(r.out.trim());
       }
       case "defold_stop": {
         const force = boolArg(args.force, "force");
@@ -892,16 +1053,14 @@ export function createServer(projects?: Record<string, Project>) {
           return text(`killed ${killed[2]} (pid ${killed[1]}); port ${p.port} is free`);
         }
         const r = await bridgeCall({ cmd: "quit" }, p.port);
+        const no = refusal(r);
+        if (no !== null) throw new Error(`quit failed (${no}): ${JSON.stringify(r)}`);
         // Wait for the engine to let go of the port, so a defold_run straight
         // after does not find it still held (bridge backlog 13).
         const deadline = Date.now() + 5_000;
         let free = false;
         while (Date.now() < deadline) {
-          const held = await new Promise<boolean>((res) => {
-            const sock = net.connect({ host: "127.0.0.1", port: p.port });
-            sock.once("connect", () => { sock.destroy(); res(true); });
-            sock.once("error", () => res(false));
-          });
+          const held = await portAccepts(p.port, Math.max(deadline - Date.now(), 1));
           if (!held) { free = true; break; }
           await new Promise((res) => setTimeout(res, 200));
         }
@@ -912,6 +1071,8 @@ export function createServer(projects?: Record<string, Project>) {
       case "defold_start": {
         const extra = objectArg(args.options, "options");
         const r = await bridgeCall({ ...extra, cmd: "start" }, p.port);
+        const no = refusal(r);
+        if (no !== null) throw new Error(`start failed (${no}): ${JSON.stringify(r)}`);
         return text(JSON.stringify(r));
       }
       case "defold_input": {
@@ -923,16 +1084,20 @@ export function createServer(projects?: Record<string, Project>) {
         let inCombat = false;
         for (let i = 0; i < triggers.length; i++) {
           const t = triggers[i];
-          const r = await bridgeCall({ cmd: "input", trigger: t }, p.port);
-          if (r?.error || r?.ok === false) {
-            throw new Error(
-              `input '${t}' failed (${r.error ?? "ok=false"})` +
-              (applied.length ? `; already applied: ${applied.join(", ")}` : ""),
-            );
+          const already = applied.length ? `; already applied: ${applied.join(", ")}` : "";
+          let r: any;
+          try {
+            r = await bridgeCall({ cmd: "input", trigger: t }, p.port);
+          } catch (e: any) {
+            // A connection that fails mid-batch still has to say which keys
+            // went through, or a retry repeats them.
+            throw new Error(`input '${t}' failed (${e.message})${already}`);
           }
+          const no = refusal(r);
+          if (no !== null) throw new Error(`input '${t}' failed (${no})${already}`);
           applied.push(t);
           // A per-key line only when the game reports something worth reading.
-          if (r?.mode_before !== undefined && r.mode !== r.mode_before) {
+          if (modeChanged(r)) {
             report.push(`${t}: ${r.mode_before} -> ${r.mode}`);
           }
           if (r?.handled === false) report.push(`${t}: not handled`);
@@ -940,7 +1105,12 @@ export function createServer(projects?: Record<string, Project>) {
           if (r?.in_combat !== undefined) inCombat = r.in_combat === true;
           if (met) { stopped = `stopped after ${t} (${i + 1} of ${triggers.length}): ${met}`; break; }
         }
-        const screen = await bridgeCall({ cmd: "screen" }, p.port);
+        let screen: any;
+        try {
+          screen = await bridgeCall({ cmd: "screen" }, p.port);
+        } catch (e: any) {
+          throw new Error(`screen after input failed (${e.message}); applied: ${applied.join(", ")}`);
+        }
         const head = [...report, ...(stopped ? [stopped] : [])];
         return text((head.length ? `[${head.join("; ")}]\n` : "") + frameOrJson(screen));
       }
@@ -953,7 +1123,7 @@ export function createServer(projects?: Record<string, Project>) {
           throw new Error("defold_screenshot needs Windows (it captures the window with PrintWindow)");
         }
         const here = dirname(fileURLToPath(import.meta.url));
-        const out = join(tmpdir(), "mcp-defold", `port${p.port}-${Date.now()}.png`);
+        const out = screenshotPath(p.port);
         const r = await runPwsh(
           ["-File", join(here, "screenshot.ps1"), "-Port", String(p.port), "-Out", out],
           tmpdir(), 30_000,

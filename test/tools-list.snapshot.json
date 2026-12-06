@@ -16,10 +16,12 @@
         },
         "cmd": {
           "description": "Bridge command (e.g. 'ping', 'screen', 'advance')",
+          "minLength": 1,
           "type": "string"
         },
         "project": {
           "description": "Registered project to target. Registry changes apply on the next call; the default project name is pinned at startup (or the first valid registry).",
+          "minLength": 1,
           "type": "string"
         }
       },
@@ -43,6 +45,7 @@
       "properties": {
         "project": {
           "description": "Registered project to target. Registry changes apply on the next call; the default project name is pinned at startup (or the first valid registry).",
+          "minLength": 1,
           "type": "string"
         },
         "stop_on": {
@@ -63,9 +66,11 @@
           "description": "Trigger ids pressed in order, e.g. [\"key_w\",\"key_w\",\"key_e\"]; at most 100 per call",
           "items": {
             "maxLength": 64,
+            "minLength": 1,
             "type": "string"
           },
           "maxItems": 100,
+          "minItems": 1,
           "type": "array"
         }
       },
@@ -89,6 +94,7 @@
       "properties": {
         "project": {
           "description": "Registered project to target. Registry changes apply on the next call; the default project name is pinned at startup (or the first valid registry).",
+          "minLength": 1,
           "type": "string"
         },
         "tail": {
@@ -113,6 +119,7 @@
       "properties": {
         "project": {
           "description": "Registered project to target. Registry changes apply on the next call; the default project name is pinned at startup (or the first valid registry).",
+          "minLength": 1,
           "type": "string"
         },
         "skip_build": {
@@ -137,6 +144,7 @@
       "properties": {
         "project": {
           "description": "Registered project to target. Registry changes apply on the next call; the default project name is pinned at startup (or the first valid registry).",
+          "minLength": 1,
           "type": "string"
         }
       },
@@ -157,6 +165,7 @@
       "properties": {
         "project": {
           "description": "Registered project to target. Registry changes apply on the next call; the default project name is pinned at startup (or the first valid registry).",
+          "minLength": 1,
           "type": "string"
         }
       },
@@ -181,6 +190,7 @@
         },
         "project": {
           "description": "Registered project to target. Registry changes apply on the next call; the default project name is pinned at startup (or the first valid registry).",
+          "minLength": 1,
           "type": "string"
         }
       },
@@ -201,6 +211,7 @@
       "properties": {
         "project": {
           "description": "Registered project to target. Registry changes apply on the next call; the default project name is pinned at startup (or the first valid registry).",
+          "minLength": 1,
           "type": "string"
         }
       },
@@ -225,6 +236,7 @@
         },
         "project": {
           "description": "Registered project to target. Registry changes apply on the next call; the default project name is pinned at startup (or the first valid registry).",
+          "minLength": 1,
           "type": "string"
         }
       },
@@ -245,6 +257,7 @@
       "properties": {
         "project": {
           "description": "Registered project to target. Registry changes apply on the next call; the default project name is pinned at startup (or the first valid registry).",
+          "minLength": 1,
           "type": "string"
         },
         "tail": {

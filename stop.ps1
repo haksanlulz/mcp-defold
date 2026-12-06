@@ -5,8 +5,10 @@
 # `FAIL: <reason>` and exits 1.
 param([Parameter(Mandatory)][int]$Port)
 $ErrorActionPreference = 'Stop'
+# The bridge listens on 127.0.0.1 (PROTOCOL.md). Another process can hold the
+# same port on another address; never pick that one.
 try {
-  $conn = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop | Select-Object -First 1
+  $conn = Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort $Port -State Listen -ErrorAction Stop | Select-Object -First 1
 } catch {
   Write-Output "FAIL: nothing is listening on port $Port"
   exit 1
@@ -20,7 +22,7 @@ if ($proc.ProcessName -notlike 'dmengine*') {
 }
 & taskkill /PID $procId /T /F | Out-Null
 for ($i = 0; $i -lt 50; $i++) {
-  if (-not (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)) {
+  if (-not (Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)) {
     Write-Output "KILLED $procId $($proc.ProcessName)"
     exit 0
   }
