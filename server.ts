@@ -327,13 +327,24 @@ function bridgeSocketCall(req: BridgeReq, port: number, timeoutMs: number, budge
 
 // --- script runner ------------------------------------------------------------
 
-// Kill the whole process tree: on Windows child.kill() stops only the pwsh
-// wrapper and orphans whatever it spawned (bob/java, a headless engine).
+// Kill the whole process tree: child.kill() stops only the pwsh wrapper and
+// orphans whatever it spawned (bob/java, a headless engine). Windows walks the
+// tree with taskkill. Elsewhere the runners start pwsh as the leader of its own
+// process group (PWSH_SPAWN), so a signal to the negative pid reaches every
+// process the script started.
+const PWSH_SPAWN = { detached: process.platform !== "win32" };
+
 function killTree(child: ReturnType<typeof spawn>) {
   if (process.platform === "win32" && child.pid) {
     const tk = spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"]);
     tk.on("error", () => child.kill()); // taskkill missing/failed -> fall back
     tk.unref();
+  } else if (child.pid) {
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch {
+      child.kill(); // the group is gone or was never formed
+    }
   } else {
     child.kill();
   }
@@ -393,7 +404,7 @@ function outputCollector() {
 export function runPwsh(args: string[], cwd: string, timeoutMs: number): Promise<{ code: number; out: string }> {
   return new Promise((resolve, reject) => {
     ensureRoot(cwd);
-    const child = spawn("pwsh", ["-NoProfile", ...args], { cwd });
+    const child = spawn("pwsh", ["-NoProfile", ...args], { cwd, ...PWSH_SPAWN });
     const out = outputCollector();
     const timer = setTimeout(() => {
       killTree(child);
@@ -445,7 +456,7 @@ export function runPwshUntilMarker(
 ): Promise<MarkerRun> {
   return new Promise((resolve, reject) => {
     ensureRoot(cwd);
-    const child = spawn("pwsh", ["-NoProfile", ...args], { cwd });
+    const child = spawn("pwsh", ["-NoProfile", ...args], { cwd, ...PWSH_SPAWN });
     const out = outputCollector();
     let settled = false;
     const finish = (result: MarkerRun | Error) => {
