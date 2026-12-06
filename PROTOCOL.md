@@ -26,6 +26,21 @@ working skeleton.
 | `start` | any game-defined options | `{"ok": true}` (skip the front-end, begin a run) |
 | `quit` | — | `{"ok": true}`, then exit |
 
+### Optional fields in the `input` reply
+
+`defold_input`'s `stop_on` reads these from each key's reply. All are
+optional; a bridge that does not report a field never meets the condition
+that reads it.
+
+| field | read by | meaning |
+|---|---|---|
+| `mode_before`, `mode` | `mode_change` (needs both) | game mode before and after the key |
+| `down` | `down` | met when `true` (game-defined) |
+| `turn` | `player_turn` | met when `"player"` |
+| `scene` | `scene` | met when `true` (game-defined) |
+| `in_combat` | `combat_end` | whether combat is on after the key |
+| `in_combat_before` | `combat_end` | whether combat was on before the key. Without it, the server knows combat was on only from an earlier key's `in_combat` in the same batch, so a batch whose first key ends a fight already under way does not stop. |
+
 Anything else is reachable through the `defold_bridge` passthrough tool, so
 you can add game-specific commands (fast-forward the sim, grant an item,
 teleport) without touching this server.

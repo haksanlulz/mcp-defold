@@ -581,10 +581,14 @@ function boolArg(v: unknown, label: string): boolean {
 // the default is the same silent substitution by another route. Its two
 // sibling validators, commandArg and triggerList, both reject it; this one now
 // matches them.
+//
+// null is refused too, though the other validators read it as absent: a
+// client that sends project: null meant some game, and the schema says string.
 function projectArg(v: unknown, fallback: string): string {
-  if (v === undefined || v === null) return fallback;
+  if (v === undefined) return fallback;
   if (typeof v !== "string") {
-    throw new Error(`project must be a string, got ${Array.isArray(v) ? "an array" : typeof v}`);
+    const got = v === null ? "null" : Array.isArray(v) ? "an array" : typeof v;
+    throw new Error(`project must be a string, got ${got}`);
   }
   if (!v) {
     throw new Error("project must be a non-empty string");
@@ -619,7 +623,7 @@ function triggerList(v: unknown): string[] {
 }
 
 // Conditions defold_input can stop a batch on, read from the bridge's per-key
-// reply (mode_before / mode / down / turn / scene / in_combat). A bridge that
+// reply (mode_before / mode / down / turn / scene / in_combat / in_combat_before). A bridge that
 // does not report a field never meets the condition that reads it.
 export const STOP_CONDITIONS = ["down", "mode_change", "player_turn", "scene", "combat_end"] as const;
 
@@ -640,13 +644,18 @@ function modeChanged(r: any): boolean {
   return r?.mode_before !== undefined && r?.mode !== undefined && r.mode !== r.mode_before;
 }
 
+// combat_end needs to know combat was on before the key. A bridge that reports
+// in_combat_before says so per key; without it, wasInCombat is what the batch
+// has tracked from earlier replies (false at the start of a batch, so a batch
+// whose first key ends a fight already under way cannot see it).
 export function stopMet(conds: string[], r: any, wasInCombat: boolean): string | null {
+  const before = typeof r?.in_combat_before === "boolean" ? r.in_combat_before : wasInCombat;
   for (const c of conds) {
     if (c === "down" && r?.down === true) return c;
     if (c === "mode_change" && modeChanged(r)) return c;
     if (c === "player_turn" && r?.turn === "player") return c;
     if (c === "scene" && r?.scene === true) return c;
-    if (c === "combat_end" && wasInCombat && r?.in_combat === false) return c;
+    if (c === "combat_end" && before && r?.in_combat === false) return c;
   }
   return null;
 }

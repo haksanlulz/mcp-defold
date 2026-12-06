@@ -419,3 +419,31 @@ describe.runIf(process.platform === "win32")("force-stop and screenshot read the
     }
   }, PWSH_TIMEOUT);
 });
+
+describe("decided behaviour", () => {
+  it("project: null is refused, not read as the default project", async () => {
+    const b = await fakeBridge(() => ({ frame: "DEFAULT GAME" }));
+    const client = await connectTo(game(b.port));
+    await expect(
+      client.callTool({ name: "defold_screen", arguments: { project: null } }),
+    ).rejects.toThrow(/project must be a string, got null/);
+    expect(b.reqs).toEqual([]);
+  });
+
+  it("combat_end reads in_combat_before when the bridge reports it", async () => {
+    // Combat was already on when the batch began; the first key ends it.
+    expect(stopMet(["combat_end"], { in_combat_before: true, in_combat: false }, false)).toBe("combat_end");
+    // An explicit false outranks what the batch tracked so far.
+    expect(stopMet(["combat_end"], { in_combat_before: false, in_combat: false }, true)).toBeNull();
+    // Without the field, the tracked state still decides.
+    expect(stopMet(["combat_end"], { in_combat: false }, true)).toBe("combat_end");
+    const b = await fakeBridge((q) => (q.cmd === "input" ? { ok: true, in_combat_before: true, in_combat: false } : { frame: "F" }));
+    const client = await connectTo(game(b.port));
+    const res = await client.callTool({
+      name: "defold_input",
+      arguments: { triggers: ["final_hit", "move_east"], stop_on: ["combat_end"] },
+    });
+    expect(textOf(res)).toMatch(/stopped after final_hit \(1 of 2\): combat_end/);
+    expect(b.reqs.map((r) => r.trigger ?? r.cmd)).toEqual(["final_hit", "screen"]);
+  });
+});

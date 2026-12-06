@@ -90,6 +90,12 @@ local function respond(req)
   elseif req.cmd == "state" then
     return read_state()
   elseif req.cmd == "input" then
+    -- Optional per-key fields defold_input's stop_on reads (PROTOCOL.md), e.g.
+    -- local before = in_combat()  -- read BEFORE the key is applied
+    -- inject_input(...)
+    -- return { ok = true, in_combat_before = before, in_combat = in_combat() }
+    -- in_combat_before lets combat_end fire when the batch's first key ends a
+    -- fight that was already under way.
     inject_input(tostring(req.trigger))
     return { ok = true }
   elseif req.cmd == "start" then
