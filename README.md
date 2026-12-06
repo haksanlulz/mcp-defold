@@ -32,10 +32,10 @@ Runs directly with [`tsx`](https://github.com/privatenumber/tsx); no build step.
 
 Two Node floors, and they are different numbers.
 
-- Runtime: `package.json` declares `engines: >=18` and the single runtime dependency agrees, but that bound is declared and hasn't been measured. CI runs 20 and 22; nothing here has been run on 18.
-- Development: higher, and measured. `npm install` pulls vitest (4.1.11 as locked, `engines: ^20.0.0 || ^22.0.0 || >=24.0.0`), which pulls vite (8.2.2, `^20.19.0 || >=22.12.0`). Without `engine-strict` that's a warning, and this repo ships no `.npmrc`, so an install on 18 is untested, which isn't the same as known broken.
+- Runtime: `package.json` declares `engines: >=18` and the single runtime dependency agrees, but that bound is declared and hasn't been measured. CI runs 22 and 24; nothing here has been run on 18 or 20.
+- Development: higher, and measured. `npm install` pulls vitest (5.1.2 as locked, `engines: ^22.12.0 || ^24.0.0 || >=26.0.0`), which pulls vite (8.4.0, `^20.19.0 || >=22.12.0`). Without `engine-strict` that's a warning, and this repo ships no `.npmrc`, so an install on 18 or 20 is untested, which isn't the same as known broken.
 
-Node 20 or newer to work on it. Below that, treat the runtime bound as unverified.
+Node 22.12 or newer to work on it. Below that, treat the runtime bound as unverified.
 
 ## Use it from an MCP client
 
