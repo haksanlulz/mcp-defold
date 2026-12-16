@@ -805,7 +805,14 @@ export function createServer(projects?: Record<string, Project>) {
 
   const server = new Server(
     { name: "mcp-defold", version: "1.0.0" },
-    { capabilities: { tools: {} } },
+    {
+      capabilities: { tools: {} },
+      instructions:
+        "Projects come from the local registry file projects.json (template: projects.example.json); pass `project` to target one. " +
+        "Call defold_start before playing a game: tests passing do not show the game runs. " +
+        "defold_start takes `options` as an object, passed through to the game's start request (for example {options: {mode: \"casual\"}}). " +
+        "A project needs its own in-game bridge (example/bridge.lua, PROTOCOL.md).",
+    },
   );
 
   const PROJECT_PROP = {
