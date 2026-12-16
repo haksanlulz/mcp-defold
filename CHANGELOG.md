@@ -6,6 +6,7 @@ All notable changes to this project are recorded here. The format follows [Keep 
 
 ### Added
 
+- The server sends `instructions` on initialize: the project registry, calling `defold_start` before playing, the `options` object, and the in-game bridge.
 - `defold_screenshot`: a PNG of the game's real window, taken without focus.
 - `defold_input` takes `stop_on` and reports per key; `defold_stop` waits for the engine to exit and can force it.
 - The project registry reloads on every tool call.
